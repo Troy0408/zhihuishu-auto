@@ -10,7 +10,7 @@
     <header>
       <div class="title">
         智慧树自动刷课
-        <span class="ver">v0.5.0</span>
+        <span class="ver">v0.9.5</span>
       </div>
       <label class="switch" title="总开关">
         <input type="checkbox" id="enabled" />
@@ -24,6 +24,45 @@
     </section>
 
     <section class="rows">
+      <label class="row" title="实验性：调用页面同款接口把当前知识点资源直接标为已完成，不实际播放；仅支持新版页面，接口不生效时自动回退正常播放">
+        <span>直接完成（不播放，实验）</span>
+        <input type="checkbox" id="directComplete" />
+      </label>
+      <label class="row" title="打开「知识点掌握度 → 去提升」的 H5 练习页时，自动抓取答案逐题保存并提交，提交后回到知识点页">
+        <span>知识点练习自动作答（H5）</span>
+        <input type="checkbox" id="autoExam" />
+      </label>
+      <label class="row" title="进入新版 AI 智慧课程学习页后，自动在后台完成整门课未完成的视频/课件等资源（不跳转页面、不刷新），完成后知识点自动达标">
+        <span>进入学习页自动刷视频/知识点</span>
+        <input type="checkbox" id="autoBatchVideo" />
+      </label>
+      <label class="row" title="进入新版 AI 智慧课程学习页后，自动扫描整门课有题的知识点并在后台依次作答提交（不跳转页面）">
+        <span>进入学习页自动批量刷题</span>
+        <input type="checkbox" id="autoBatchExam" />
+      </label>
+      <label class="row" title="打开智慧树 H5 学习页（studywisdomh5.zhihuishu.com/study/index?recruitAndCourseId=...）后，自动在后台逐段上报播放进度刷完视频，并自动作答提交视频内弹题">
+        <span>进入 H5 学习页自动刷视频+弹题</span>
+        <input type="checkbox" id="autoWisdom" />
+      </label>
+      <label class="row" title="打开作业/章节测试 H5 做题页（onlineexamh5new.zhihuishu.com/stuExamWeb.html#/webExamList/dohomework/...）后，自动读取题目、用下方配置的 AI 大模型作答并逐题保存；是否交卷由下一项决定">
+        <span>进入作业做题页自动作答</span>
+        <input type="checkbox" id="autoHomework" />
+      </label>
+      <label class="row" title="作业/章节测试全部作答完成后自动交卷（交卷后一般不能再修改，请确保已配置 AI 答题模型；取消勾选则只逐题保存，由你在页面核对后手动提交）">
+        <span>作业作答后自动交卷</span>
+        <input type="checkbox" id="homeworkSubmit" />
+      </label>
+      <label class="row" title="作业/章节测试答题时不调用 AI：优先使用平台解析接口抓到的标准答案与本地答案库，抓不到答案的题跳过不保存；适合不想消耗 AI 额度时使用">
+        <span>作业仅抓答案（不调用 AI）</span>
+        <input type="checkbox" id="homeworkNoAI" />
+      </label>
+      <label class="row" title="每个知识点刷一遍：只做未满掌握度的有题知识点各一轮；刷到满掌握度：反复作答直到 100%（最多 8 轮）">
+        <span>批量刷题模式</span>
+        <select id="batchMode">
+          <option value="once">每个知识点刷一遍</option>
+          <option value="full">刷到满掌握度</option>
+        </select>
+      </label>
       <label class="row">
         <span>自动静音</span>
         <input type="checkbox" id="mute" />
@@ -57,6 +96,22 @@
       </label>
     </section>
 
+    <section class="actions actions-batch">
+      <button id="batchVideoRun" title="在新版学习页直接用接口完成整门课所有未完成的视频/课件等资源与知识点（不播放、不跳页面、不刷新）">一键刷视频/知识点</button>
+      <button id="batchRun" title="在新版学习页扫描整门课有题的知识点，并在后台逐个自动作答提交">一键刷有题知识点</button>
+      <button id="batchStop" class="ghost" disabled title="停止当前正在执行的批量任务">停止</button>
+    </section>
+
+    <section class="actions actions-wisdom" id="wisdomActions" style="display: none">
+      <button id="wisdomRun" title="在智慧树 H5 学习页逐段上报播放进度刷完所有未完成视频（默认 6 倍速、10 秒一段），并自动作答提交视频内弹题">一键刷 H5 视频+弹题</button>
+      <button id="wisdomStop" class="ghost" disabled title="停止当前正在执行的 H5 刷课任务">停止</button>
+    </section>
+
+    <section class="actions actions-homework" id="homeworkActions" style="display: none">
+      <button id="homeworkRun" title="在作业/章节测试做题页自动读取题目，优先直接抓平台标准答案 / 本地答案库，抓不到时再用 AI 作答并逐题保存；勾选「作业作答后自动交卷」时全部作答完成后自动提交（交卷后一般不可修改，建议先只保存核对）">一键作答并交卷</button>
+      <button id="homeworkStop" class="ghost" disabled title="停止当前正在执行的作业作答任务（已保存的题目会保留，下次继续时自动跳过）">停止</button>
+    </section>
+
     <section class="rows ai-box">
       <label class="row">
         <span>自动过安全验证（AI 视觉）</span>
@@ -78,8 +133,12 @@
           <input type="text" id="aiBaseUrl" placeholder="https://api.siliconflow.cn/v1" spellcheck="false" />
         </label>
         <label class="field">
-          <span>模型名称 (需支持视觉识图)</span>
+          <span>视觉模型（安全验证识图用）</span>
           <input type="text" id="aiModel" placeholder="Qwen/Qwen2.5-VL-72B-Instruct" spellcheck="false" />
+        </label>
+        <label class="field">
+          <span>文本答题模型（作业/章节测试用，留空复用上方模型）</span>
+          <input type="text" id="aiTextModel" placeholder="如 deepseek-chat / Qwen/Qwen2.5-72B-Instruct" spellcheck="false" />
         </label>
         <label class="field">
           <span>API Key</span>
@@ -89,7 +148,7 @@
           </div>
         </label>
         <div class="ai-hint" id="aiHint">
-          用于自动识别「请点击灰色大写U」等 3D 立体字安全验证。
+          用于自动识别「请点击灰色大写U」等 3D 立体字安全验证，以及作业/章节测试做题页在抓不到平台答案/答案库时的 AI 自动答题（勾选「作业仅抓答案（不调用 AI）」则无需填写）。
         </div>
       </div>
     </section>

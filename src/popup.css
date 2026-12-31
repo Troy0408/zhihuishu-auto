@@ -268,6 +268,19 @@ header {
   margin-bottom: 10px;
 }
 
+.actions-batch {
+  flex-wrap: wrap;
+}
+
+.actions-batch #batchVideoRun,
+.actions-batch #batchRun {
+  flex: 1 1 calc(50% - 4px);
+}
+
+.actions-batch #batchStop {
+  flex: 1 1 100%;
+}
+
 button {
   flex: 1;
   padding: 8px 10px;

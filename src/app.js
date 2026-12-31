@@ -1,16 +1,14 @@
 /**
- * 智慧树共享课自动刷课 —— 内容脚本主体（v0.4.3）。
+ * 智慧树自动刷课 —— 内容脚本主体（v0.7.1）。
  *
- * 核心机制：
- *   - 通过同步桥接调用 src/main-world.js 中已接管的 stuStudy Vue 实例（vm）：
- *     1) 弹题作答：直接调用 vm.topicClickQot(opt, 1) 并选取 result===1 的正确项（兼容单选/多选/判断/多题连弹）
- *     2) 关闭弹题：直接调用 vm.closeTest({ isTrusted: true })，彻底避开合成 DOM 点击导致的 notTrustScript() 拦截
- *     3) 未完成检测与重播：视频播到底时检查当前小节是否真正出现完成对勾（isStudiedLesson===1 / .time_icofinish）；
- *        若未完成（如卡在 48%/61%/74%），自动从 00:00 重新播放当前视频，直到拿到完成对勾后再切换到下一集
- *     4) 后台防节流双保险：
- *        - 通过与 MV3 后台 Service Worker 建立长连接（zhs-keepalive）接收每 2s 一次的不受后台节流影响的心跳
- *        - 结合真实挂钟时间（Wall-Clock）多步补偿 totalStudyTimeFun 与 learningTimeRecord，彻底解决后台刷课进度折半问题
- *     5) 严格按序补刷：若检测到当前小节之前存在未完成小节（如已跳到 3.3 但 3.1/3.2 仍未出对勾），自动切回最早未完成小节逐个刷满
+ * 同时适配两套页面：
+ *   A. 旧版共享课：studyvideoh5.zhihuishu.com/stuStudy
+ *      - 通过同步桥接调用 main-world.js 接管的 stuStudy Vue 实例（vm）
+ *      - 弹题作答 / 安全关闭 / 未完成重播 / 后台计时补偿
+ *   B. 新版 AI 智慧课程：ai-smart-course-student-pro.zhihuishu.com/learnPage/:courseId/:nodeUid/:classId
+ *      - Vue 3 + Element Plus，无 stuStudy 实例，改为纯 DOM/播放器驱动：
+ *        自动播放静音、AI 随堂检测自动作答/跳过、资源级完成检测（.finished-icon / 80% 规则）、
+ *        未完成自动重播、自动切换下一资源与下一知识点
  */
 (() => {
   'use strict';
@@ -20,6 +18,18 @@
   const CFG = window.ZHS_CONFIG || {};
   const SEL = CFG.selectors || {};
   const TXT = CFG.text || {};
+  const NEW = CFG.newPlatform || {};
+
+  function detectPlatform() {
+    try {
+      if (location.hostname === 'studyvideoh5.zhihuishu.com') return 'legacy';
+      if (/\/learnPage\//i.test(location.pathname)) return 'new';
+      if (/ai-smart-course/i.test(location.hostname)) return 'new';
+    } catch (e) {}
+    return 'legacy';
+  }
+  const PLATFORM = detectPlatform();
+  const isNewSite = () => PLATFORM === 'new';
 
   const REQ_EVENT = '__zhs_mw_req__';
   const REQ_ATTR = 'data-zhs-req';
@@ -27,6 +37,12 @@
 
   const DEFAULTS = {
     enabled: true,
+    // 新版「直接完成」（实验性）：调用页面同款加密接口 /studyRecord/completed 把当前知识点资源直接标为已完成，失败自动回退正常播放
+    directComplete: false,
+    // 学习页「知识点批量刷题」：一键后台扫描整门课有题的知识点并自动作答提交
+    batchMode: 'once', // once：每个有题知识点刷一轮；full：反复刷到满掌握度
+    autoBatchExam: false, // 进入学习页后自动开始批量刷题
+    autoBatchVideo: false, // 进入学习页后自动开始批量刷视频/知识点资源
     mute: true,
     speed: 1,
     autoNext: true,
@@ -72,6 +88,37 @@
     jumpTried: false,
     blocked: false,
     badge: null,
+    // 新版页面专用状态
+    newEndPending: false,
+    newEndTimer: 0,
+    newAdvancePending: false,
+    newNonVideoClickAt: 0,
+    newAllDoneKey: '',
+    newLogKey: '',
+    // 新版视频「真实观看进度」追踪：防止页面把续播点直接定位到末尾时被 80% 兜底误判为已完成
+    newWatchKey: '',
+    newWatchStart: 0,
+    newWatchMax: 0,
+    // 新版无视频/无片源时自动点资源卡片重试加载播放器
+    newLoadKey: '',
+    newLoadRetryAt: 0,
+    newLoadRetryCount: 0,
+    newNoSrcSince: 0,
+    // 新版「直接完成」状态
+    directKickAt: 0,
+    directStatus: null,
+    directDoneAt: 0,
+    // 学习页「知识点批量刷题」状态
+    batch: null,
+    batchDismissed: false,
+    batchHud: null,
+    batchHudText: null,
+    batchHudStop: null,
+    batchHudClose: null,
+    batchSyncAt: 0,
+    batchAutoKey: '',
+    batchAutoKickAt: 0,
+    videoBatchAutoKey: '',
   };
 
   // ---------- 基础工具 ----------
@@ -124,7 +171,9 @@
    */
   function clickEl(el) {
     if (!el || !el.isConnected) return false;
-    if (el.closest('#container')) return false;
+    const playerSel =
+      toArr(SEL.playerContainer).join(', ') || '#container, #videoContStudy, #videoContainer';
+    if (el.closest(playerSel)) return false;
     const r = el.getBoundingClientRect();
     const x = Math.round(r.left + r.width / 2) || 100;
     const y = Math.round(r.top + r.height / 2) || 100;
@@ -253,7 +302,11 @@
 
     v.addEventListener('ended', () => {
       S.endedSrc = v.currentSrc || v.src || '';
-      scheduleEndCheck(rand(2800, 4800));
+      if (isNewSite()) {
+        scheduleNewEndCheck(rand(1800, 3000));
+      } else {
+        scheduleEndCheck(rand(2800, 4800));
+      }
     });
 
     v.addEventListener('pause', () => {
@@ -261,13 +314,30 @@
       setTimeout(() => {
         if (!S.video || S.video !== v) return;
         if (!v.paused) return;
+        if (isNewSite()) {
+          if (isNewQuizOpen()) return;
+          const active = getNewActiveCard();
+          if (active && active.done) return;
+        }
         // 如果是在视频结尾处暂停（相当于播到底），走结尾完成度检测
         if (v.ended || (v.duration > 10 && v.currentTime >= v.duration - 1.5)) {
-          scheduleEndCheck(rand(2000, 3500));
+          if (isNewSite()) {
+            scheduleNewEndCheck(rand(2000, 3200));
+          } else {
+            scheduleEndCheck(rand(2000, 3500));
+          }
           return;
         }
-        const st = callMainWorld('getState');
-        if (S.quizOpen || S.captchaOpen || (st && (st.testDialog || st.captchaOpen || st.faceVisible)) || findQuizDialog()) return;
+        const st = isNewSite() ? null : callMainWorld('getState');
+        if (
+          S.quizOpen ||
+          S.captchaOpen ||
+          (st && (st.testDialog || st.captchaOpen || st.faceVisible)) ||
+          (!isNewSite() && findQuizDialog()) ||
+          (isNewSite() && isNewQuizOpen())
+        ) {
+          return;
+        }
         tryPlay(v);
       }, 1200);
     });
@@ -280,7 +350,7 @@
       if (S.settings.enabled && t - S.lastTimeupdateSyncAt >= 1000) {
         S.lastTimeupdateSyncAt = t;
         callMainWorld('ensurePlay');
-        checkReplayCompletedMidway();
+        if (!isNewSite()) checkReplayCompletedMidway();
       }
     });
 
@@ -871,11 +941,1257 @@
     }
   }
 
+  // ==================== 新版 AI 智慧课程学习页适配 ====================
+  // 页面：ai-smart-course-student-pro.zhihuishu.com/learnPage/:courseId/:nodeUid/:classId
+  // 结构要点（来自页面脚本实测）：
+  //   - 目录节点：.list-container .list-item[data-node-uid]（个性化）或 .section-item-collapse-info（章节）
+  //     当前节点带 .is-selected / .active，节点进度文案「资源 x / y」或「必学 x / y」
+  //   - 资源卡片：.basic-info-video-card-container，当前资源带 .active，已完成带 .finished-icon
+  //   - 播放器：#videoContStudy（默认 idName）或 #videoContainer 内的 <video>
+  //   - 页面自身每 10s 调用 /studyRecord/report 上报 studyTime，正常速度看满 80% 即视为该资源完成
+  //   - 切换节点会 router.push 后 window.location.reload()，因此用点击目录节点触发即可
+
+  function getNewRouteInfo() {
+    try {
+      const m = location.pathname.match(/\/learnPage\/([^/]+)\/([^/]+)\/([^/?#]+)/i);
+      if (m) return { courseId: m[1], nodeUid: m[2], classId: m[3], key: `${m[1]}|${m[2]}|${m[3]}` };
+    } catch (e) {}
+    return { courseId: '', nodeUid: '', classId: '', key: location.pathname + location.search };
+  }
+
+  // ---------- 新版目录节点跳转安全层 ----------
+  // 新版页面点击任意目录节点（哪怕是当前已选中的节点）都会 router.push 后 window.location.reload()。
+  // 页面加载慢或状态误判时，插件若反复点击目录节点就会造成整页无限刷新。
+  // 因此所有目录节点跳转必须经过这里：
+  //   1) 绝不点击当前节点
+  //   2) 跳转记录写入 sessionStorage（reload 后仍保留）：短冷却 + 「重复目标节点」回环熔断
+  //      （只限制回环/重复，不限制正常的顺序向后推进，否则快速刷课时会被误熔断）
+  const NEW_NAV_KEY = 'zhs_new_node_nav';
+
+  function readNewNav() {
+    try {
+      const raw = sessionStorage.getItem(NEW_NAV_KEY);
+      const data = raw ? JSON.parse(raw) : null;
+      if (data && typeof data === 'object') {
+        return {
+          lockUntil: Number(data.lockUntil) || 0,
+          history: Array.isArray(data.history) ? data.history.filter((x) => typeof x === 'number') : [],
+          targets: Array.isArray(data.targets)
+            ? data.targets.filter((x) => x && typeof x === 'object' && x.uid)
+            : [],
+          lastTargetUid: String(data.lastTargetUid || ''),
+          lastAt: Number(data.lastAt) || 0,
+          tripped: Boolean(data.tripped),
+        };
+      }
+    } catch (e) {}
+    return { lockUntil: 0, history: [], targets: [], lastTargetUid: '', lastAt: 0, tripped: false };
+  }
+
+  function writeNewNav(nav) {
+    try {
+      sessionStorage.setItem(NEW_NAV_KEY, JSON.stringify(nav));
+    } catch (e) {}
+  }
+
+  function isNewNavLocked() {
+    try {
+      return readNewNav().lockUntil > now();
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * 安全点击目录节点（会触发页面切换知识点并 reload）。
+   * 返回 true 表示已点击；false 表示被拦截（当前节点 / 冷却中 / 已熔断）。
+   */
+  function clickNewNodeSafely(el, targetUid, reason) {
+    if (!el || !el.isConnected) return false;
+    const route = getNewRouteInfo();
+    const uid = String(targetUid || (el.getAttribute && el.getAttribute('data-node-uid')) || '');
+    if (uid && route.nodeUid && uid === String(route.nodeUid)) {
+      log('[新版] 目标节点就是当前节点，已取消跳转（避免整页刷新）');
+      return false;
+    }
+    const t = now();
+    const nav = readNewNav();
+    nav.history = nav.history.filter((x) => t - x < 120000);
+    nav.targets = nav.targets.filter((x) => t - (Number(x.at) || 0) < 600000);
+
+    if (nav.tripped) {
+      if (t - nav.lastAt < 180000) return false;
+      nav.tripped = false;
+      nav.history = [];
+      nav.targets = [];
+    }
+
+    // 回环保护：10 分钟内已经跳过的目标节点再次成为目标，说明在节点之间来回跳（或点击未生效），熔断
+    if (uid && nav.targets.some((x) => String(x.uid) === uid)) {
+      nav.tripped = true;
+      nav.lockUntil = t + 180000;
+      nav.lastAt = t;
+      writeNewNav(nav);
+      warn('[新版] 检测到重复跳转到同一知识点，已暂停自动切换 3 分钟，避免页面反复刷新');
+      return false;
+    }
+    // 速率保护：2 分钟内最多自动切 15 次（仅防失控；正常顺序刷课不会触发）
+    if (nav.history.length >= 15) {
+      nav.tripped = true;
+      nav.lockUntil = t + 180000;
+      nav.lastAt = t;
+      writeNewNav(nav);
+      warn('[新版] 短时间内目录节点跳转过频，已暂停自动切换 3 分钟，避免页面反复刷新');
+      return false;
+    }
+
+    nav.history.push(t);
+    if (uid) nav.targets.push({ uid, at: t });
+    nav.lockUntil = t + 12000; // 页面 reload 后 12s 内不再切节点，留足加载时间
+    nav.lastTargetUid = uid;
+    nav.lastAt = t;
+    writeNewNav(nav);
+
+    if (S.settings.debug) {
+      log(`[新版] 点击目录节点切换：${(textOf(el) || uid).slice(0, 40)}（${reason}）`);
+    }
+    return clickEl(el);
+  }
+
+  function getNewNodeItems() {
+    let nodes = [];
+    for (const sel of toArr(NEW.nodeItem)) {
+      try {
+        nodes = [...document.querySelectorAll(sel)];
+      } catch (e) {
+        nodes = [];
+      }
+      if (nodes.length) break;
+    }
+    const selectedClasses = toArr(NEW.nodeSelectedClass).length
+      ? toArr(NEW.nodeSelectedClass)
+      : ['is-selected', 'active'];
+    const countRe = NEW.nodeCountRe || /(?:资源|必学|选学)\s*(\d+)\s*\/\s*(\d+)/;
+    const fallbackRe = NEW.nodeCountFallbackRe || /(\d+)\s*\/\s*(\d+)/;
+    const doneSelectors = toArr(NEW.nodeDoneIcon).length
+      ? toArr(NEW.nodeDoneIcon)
+      : ['.finished-icon'];
+    const pendingSelectors = toArr(NEW.nodePendingIcon);
+
+    return nodes.map((el, idx) => {
+      const text = textOf(el);
+      let finished = -1;
+      let total = 0;
+      let m = text.match(countRe) || text.match(fallbackRe);
+      if (m) {
+        finished = Number(m[1]);
+        total = Number(m[2]);
+      }
+      let state = 'unknown';
+      if (total > 0) {
+        state = finished >= total ? 'done' : 'pending';
+      } else {
+        for (const sel of doneSelectors) {
+          try {
+            if (el.querySelector(sel)) {
+              state = 'done';
+              break;
+            }
+          } catch (e) {}
+        }
+        if (state !== 'done') {
+          for (const sel of pendingSelectors) {
+            try {
+              if (el.querySelector(sel)) {
+                state = 'pending';
+                break;
+              }
+            } catch (e) {}
+          }
+        }
+      }
+      const selected = selectedClasses.some((c) => el.classList.contains(c));
+      return {
+        el,
+        idx,
+        text,
+        finished,
+        total,
+        state,
+        selected,
+        uid: el.getAttribute('data-node-uid') || '',
+      };
+    });
+  }
+
+  function getCurrentNewNode(items) {
+    const list = items || getNewNodeItems();
+    const route = getNewRouteInfo();
+    return (
+      list.find((x) => x.selected) ||
+      (route.nodeUid ? list.find((x) => x.uid === route.nodeUid) : null) ||
+      null
+    );
+  }
+
+  /**
+   * 判断新版资源卡片是否「真正已完成」。
+   * 关键：页面中「未完成的视频」卡片同样会渲染 .finished-icon（蓝色，内部是 "45%" 这样的学习进度），
+   * 只有文案为「已完成」的 .finished-icon 才代表完成；若把百分比进度误判为完成，
+   * 插件会认为当前资源全部完成、不再自动切换，表现为「视频能播但不会刷课」。
+   * （非视频资源卡片只在 studyStatus===1 时才出现 .finished-icon，文案同样是「已完成」）
+   */
+  function isNewCardDone(el) {
+    if (!el) return false;
+    let icons = [];
+    try {
+      icons = [...el.querySelectorAll(NEW.resourceDone || '.finished-icon')];
+    } catch (e) {
+      return false;
+    }
+    if (!icons.length) return false;
+    const doneRe = NEW.resourceDoneTextRe || /已完成/;
+    const progressRe = NEW.resourceProgressRe || /%/;
+    return icons.some((icon) => {
+      const t = textOf(icon);
+      if (doneRe.test(t)) return true;
+      if (progressRe.test(t)) return false;
+      // 仅含图标、没有文案的旧结构按完成处理
+      return !t;
+    });
+  }
+
+  /**
+   * 读取当前知识点下的资源卡片列表（按 DOM 顺序）。
+   * 自动排除「精选资源 / 推荐资源」等不计入进度区块。
+   */
+  function getNewResourceCards() {
+    const cardSel = NEW.resourceCard || '.basic-info-video-card-container';
+    const sectionSel = NEW.resourceSectionTitle || '.resources-detail-title0';
+    const titleSel = NEW.resourceTitle || '.video-title';
+    const activeClass = NEW.resourceActiveClass || 'active';
+    const ignoreRe = NEW.resourceIgnoreSectionRe || /精选|推荐/;
+
+    let nodes = [];
+    try {
+      nodes = [...document.querySelectorAll(`${sectionSel}, ${cardSel}`)];
+    } catch (e) {
+      nodes = [...document.querySelectorAll(cardSel)];
+    }
+
+    const cards = [];
+    let section = '';
+    for (const el of nodes) {
+      try {
+        if (el.matches(sectionSel)) {
+          section = textOf(el);
+          continue;
+        }
+        if (!el.matches(cardSel) || !isVisible(el)) continue;
+        if (ignoreRe.test(section)) continue;
+        const titleEl = el.querySelector(titleSel);
+        cards.push({
+          el,
+          section,
+          done: isNewCardDone(el),
+          active: el.classList.contains(activeClass),
+          name: textOf(titleEl || el).slice(0, 50),
+        });
+      } catch (e) {}
+    }
+    return cards;
+  }
+
+  function getNewActiveCard(cards) {
+    const list = cards || getNewResourceCards();
+    return list.find((c) => c.active) || null;
+  }
+
+  /**
+   * 当前知识点是否已完成（用于切换到下一个知识点）。
+   * 两个证据任一成立即可：
+   *  1) 目录节点文案「资源 x / y」显示 x >= y（目录来自 listNodeDirectory 接口，刷新可能有延迟）；
+   *  2) 当前知识点下的资源卡片全部显示「已完成」（本地实时证据，避免目录计数滞后时卡在原地）。
+   */
+  function isNewNodeDone(cur, cards) {
+    if (cur && cur.state === 'done') return true;
+    if (cards && cards.length && cards.every((c) => c.done)) return true;
+    return false;
+  }
+
+  function isNewQuizOpen() {
+    const sel = NEW.quizDialog || '.ai-classroom-quiz-dialog';
+    try {
+      return [...document.querySelectorAll(sel)].some(isVisible);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function findNewQuizElement() {
+    const sel = NEW.quizDialog || '.ai-classroom-quiz-dialog';
+    try {
+      return [...document.querySelectorAll(sel)].find(isVisible) || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function findNewQuizAction(root, re) {
+    if (!root) return null;
+    let buttons = [];
+    try {
+      buttons = [...root.querySelectorAll('button')];
+    } catch (e) {}
+    for (const btn of buttons) {
+      try {
+        if (btn.disabled || !isVisible(btn)) continue;
+        const label = textOf(btn);
+        if (label && re.test(label)) return btn;
+      } catch (e) {}
+    }
+    return null;
+  }
+
+  /**
+   * 新版 AI 随堂检测弹窗：优先选择选项并提交，等待反馈后点「明白了，继续学习」；
+   * 任何一步失败则退回「暂时跳过」/关闭按钮，确保视频恢复播放。
+   */
+  async function handleNewQuiz() {
+    if (S.quizBusy) return;
+    if (!isNewQuizOpen()) return;
+    S.quizBusy = true;
+    S.quizOpen = true;
+    renderBadge();
+
+    try {
+      await sleep(rand(1100, 2000));
+      for (let round = 0; round < 10; round++) {
+        if (!S.settings.enabled) break;
+        const dlg = findNewQuizElement();
+        if (!dlg) break;
+
+        // 若已出现结果区，等待「继续学习」按钮
+        const contNow = findNewQuizAction(dlg, /继续学习/);
+        if (contNow) {
+          clickEl(contNow);
+          log('[新版] AI 随堂检测已完成，点击继续学习');
+          break;
+        }
+
+        const optionSel = NEW.quizOption || '.quiz-option';
+        let options = [];
+        try {
+          options = [...dlg.querySelectorAll(optionSel)].filter(
+            (el) => el.isConnected && !el.disabled && isVisible(el)
+          );
+        } catch (e) {}
+
+        if (!options.length) {
+          const skip = findNewQuizAction(dlg, /跳过/);
+          if (skip) {
+            clickEl(skip);
+            log('[新版] AI 随堂检测暂无可选项，已跳过');
+            break;
+          }
+          await sleep(600);
+          continue;
+        }
+
+        const pick = options[Math.floor(Math.random() * options.length)];
+        clickEl(pick);
+        S.stats.quizAnswered++;
+        saveStats();
+        log('[新版] AI 随堂检测选择选项：', textOf(pick).slice(0, 30));
+        await sleep(rand(650, 1100));
+
+        const submit = findNewQuizAction(dlg, /提交/);
+        if (submit) {
+          clickEl(submit);
+          log('[新版] 已提交 AI 随堂检测');
+        }
+        await sleep(rand(1400, 2200));
+
+        // 等待结果返回：继续学习 / 重试 / 错误
+        for (let i = 0; i < 36; i++) {
+          const dd = findNewQuizElement();
+          if (!dd) break;
+          const cont = findNewQuizAction(dd, /继续学习/);
+          if (cont) {
+            clickEl(cont);
+            log('[新版] AI 随堂检测反馈完成，点击继续学习');
+            break;
+          }
+          const retry = findNewQuizAction(dd, /重试/);
+          if (retry) {
+            log('[新版] AI 随堂检测提交失败，稍后重试');
+            break;
+          }
+          await sleep(500);
+        }
+        break;
+      }
+
+      // 兜底：弹窗仍存在则点「暂时跳过」或关闭按钮，避免阻塞视频
+      await sleep(rand(400, 800));
+      const still = findNewQuizElement();
+      if (still) {
+        const skip =
+          findNewQuizAction(still, /跳过|继续学习/) ||
+          (() => {
+            try {
+              const c = still.querySelector(NEW.quizClose || '.quiz-close');
+              return c && !c.disabled ? c : null;
+            } catch (e) {
+              return null;
+            }
+          })();
+        if (skip) {
+          clickEl(skip);
+          log('[新版] 已关闭 AI 随堂检测弹窗');
+        }
+      }
+
+      await sleep(rand(600, 1100));
+      const v = ensureVideo();
+      if (v && S.settings.keepPlaying) tryPlay(v);
+    } catch (e) {
+      warn('[新版] AI 随堂检测处理异常:', e);
+    } finally {
+      S.quizBusy = false;
+      S.quizOpen = isNewQuizOpen();
+      renderBadge();
+    }
+  }
+
+  function resetNewWatch(v, activeCard) {
+    const route = getNewRouteInfo();
+    S.newWatchKey = `${route.key}|${(activeCard && activeCard.name) || ''}|${(v && (v.currentSrc || v.src)) || ''}`;
+    const t = v ? Number(v.currentTime) || 0 : 0;
+    S.newWatchStart = t;
+    S.newWatchMax = t;
+  }
+
+  /**
+   * 追踪新版视频「本次会话真实观看到的进度」。
+   * 页面打开/续播时可能通过 getKnowledgeVideoTime 把进度直接 seek 到上次观看位置（甚至接近末尾），
+   * 若此时仅凭 currentTime >= 80% 就判定完成，会把没真正看过的视频直接切走。
+   */
+  function trackNewWatch(v, activeCard) {
+    if (!v) return;
+    const route = getNewRouteInfo();
+    const key = `${route.key}|${(activeCard && activeCard.name) || ''}|${v.currentSrc || v.src || ''}`;
+    if (S.newWatchKey !== key) {
+      resetNewWatch(v, activeCard);
+      return;
+    }
+    const t = Number(v.currentTime) || 0;
+    if (t > S.newWatchMax) S.newWatchMax = t;
+
+    const dur = Number(v.duration);
+    if (
+      activeCard &&
+      !activeCard.done &&
+      Number.isFinite(dur) &&
+      dur > 10 &&
+      S.newWatchStart >= dur * 0.8 &&
+      t >= dur * 0.8 &&
+      !S.replayingVideoId
+    ) {
+      log('[新版] 检测到视频续播点异常（一打开就接近末尾），改为从头重播');
+      replayNewVideo(v, activeCard);
+    }
+  }
+
+  /**
+   * 本次播放是否真的从较低进度推进到了 80% 以上。
+   * 必须同时满足：观察到 ≥80% 位置，且相对本次起始位置至少真实推进了 20%（最多按 30 秒计）。
+   */
+  function isNewWatchVerified(v) {
+    const dur = v && Number(v.duration);
+    if (!v || !Number.isFinite(dur) || dur <= 5) return false;
+    const cur = Number(v.currentTime) || 0;
+    const max = Math.max(S.newWatchMax, cur);
+    const need = Math.min(dur * 0.2, 30);
+    return max >= dur * 0.8 && max - S.newWatchStart >= need;
+  }
+
+  function isNonVideoCard(el) {
+    if (!el) return false;
+    try {
+      const icon = el.querySelector('.icon-box');
+      if (!icon) return false;
+      return !icon.classList.contains('video-icon') && !icon.classList.contains('music-icon');
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * 没有找到视频播放器时：自动打开当前节点下未完成的资源卡片（点击卡片只是页面内切换预览，
+   * 不会触发整页 reload），让页面初始化/重建播放器。带冷却与次数限制，避免反复点击。
+   */
+  function maybeAutoLoadNewResource(active, cards) {
+    const list = cards || getNewResourceCards();
+    const cur = active || getNewActiveCard(list);
+    const target = cur || list.find((c) => !c.done) || null;
+    if (!target || target.done) return;
+    // 当前已选中的是明确的非视频资源（PPT/文档/图片等）：页面会自动标记完成，不要重复点击
+    if (cur && isNonVideoCard(cur.el)) return;
+    if (now() - S.startAt < 1800) return;
+
+    const key = `${getNewRouteInfo().key}|${target.name}`;
+    if (S.newLoadKey !== key) {
+      S.newLoadKey = key;
+      S.newLoadRetryAt = 0;
+      S.newLoadRetryCount = 0;
+    }
+    if (S.newLoadRetryCount >= 4) return;
+    const gap = cur ? 15000 : 5000;
+    if (now() - S.newLoadRetryAt < gap) return;
+    S.newLoadRetryAt = now();
+    S.newLoadRetryCount++;
+    log(
+      `[新版] 未检测到视频播放器，尝试打开资源卡片「${target.name}」以加载播放器（第 ${S.newLoadRetryCount} 次）`
+    );
+    clickEl(target.el);
+  }
+
+  function replayNewVideo(v, activeCard) {
+    const route = getNewRouteInfo();
+    const vid = `${route.key}|${(activeCard && activeCard.name) || ''}`;
+    if (S.replayingVideoId !== vid) {
+      S.replayingVideoId = vid;
+      S.replayCount = 1;
+    } else {
+      S.replayCount++;
+    }
+    S.replayDoneAdvancePending = false;
+    S.nextLockUntil = now() + 5000;
+    // 从头重播后重新开始记录观看进度
+    S.newWatchKey = '';
+    S.newWatchStart = 0;
+    S.newWatchMax = 0;
+    log(
+      `[新版] 资源「${(activeCard && activeCard.name) || '当前视频'}」播放完毕但尚未完成，第 ${S.replayCount} 次从头重播`
+    );
+
+    const res = callMainWorld('replayCurrent');
+    if (!res || !res.ok) {
+      if (v) {
+        try {
+          v.currentTime = 0;
+        } catch (e) {}
+        tryPlay(v);
+      }
+    }
+    S.stats.resumeClicked++;
+    saveStats();
+    renderBadge();
+  }
+
+  function scheduleNewEndCheck(delay) {
+    if (!S.settings.enabled) return;
+    if (S.newEndPending) return;
+    S.newEndPending = true;
+    clearTimeout(S.newEndTimer);
+    S.newEndTimer = setTimeout(async () => {
+      S.newEndPending = false;
+      if (!S.settings.enabled) return;
+      const v = ensureVideo();
+      if (v) {
+        const atEnd = v.ended || (v.duration > 10 && v.currentTime >= v.duration - 2);
+        if (!atEnd) return;
+      }
+
+      const beforeCards = getNewResourceCards();
+      const beforeActive = getNewActiveCard(beforeCards);
+
+      // 等页面把最后一次 /studyRecord/report 与资源状态刷新结果落地
+      await sleep(rand(2200, 3400));
+      if (!S.settings.enabled) return;
+
+      const cards = getNewResourceCards();
+      const active = getNewActiveCard(cards) || beforeActive;
+
+      if (active && active.done) {
+        S.replayingVideoId = '';
+        S.replayCount = 0;
+        if (S.settings.autoNext) advanceNew();
+        return;
+      }
+
+      // 页面资源状态刷新存在请求竞态（ya() 与 setReport 并发），若本次确实从头正常观看并推进到
+      // 平台规则要求的 80% 以上，视为已完成并进入下一资源/知识点；
+      // 若只是续播点被定位到末尾、并没有真实观看推进，则从头重播
+      const watchedOk = isNewWatchVerified(v);
+      if (watchedOk) {
+        log('[新版] 视频已播放至 80% 以上，按平台规则视为已完成，切换下一资源/知识点');
+        S.replayingVideoId = '';
+        S.replayCount = 0;
+        if (S.settings.autoNext) {
+          S.nextLockUntil = 0;
+          advanceNew(true);
+        }
+        return;
+      }
+
+      replayNewVideo(v, active);
+    }, delay);
+  }
+
+  function advanceNew(forceNodeDone) {
+    if (!S.settings.enabled) return;
+    if (now() < S.nextLockUntil) return;
+
+    const cards = getNewResourceCards();
+    const active = getNewActiveCard(cards);
+    const activeIdx = active ? cards.indexOf(active) : -1;
+    const incomplete = cards.filter((c) => !c.done);
+    const nextCard =
+      incomplete.find((c) => cards.indexOf(c) > activeIdx) ||
+      incomplete.find((c) => c !== active) ||
+      null;
+
+    if (nextCard) {
+      S.nextLockUntil = now() + 14000;
+      clickEl(nextCard.el);
+      S.stats.nextClicked++;
+      saveStats();
+      log('[新版] 切换到下一未完成资源：', nextCard.name);
+      return;
+    }
+
+    gotoNextUnfinishedNodeNew(forceNodeDone);
+  }
+
+  function gotoNextUnfinishedNodeNew(forceNodeDone) {
+    if (now() < S.nextLockUntil) return false;
+    if (isNewNavLocked()) return false;
+    const items = getNewNodeItems();
+    if (!items.length) return false;
+    const route = getNewRouteInfo();
+    const cur = getCurrentNewNode(items);
+    const cards = getNewResourceCards();
+    // 当前知识点无法识别时不做任何跳转；未完成时不跳走（视频可能只是加载慢）。
+    // forceNodeDone：视频已按平台 80% 规则确认看完，即使页面资源状态尚未刷新也允许切到下一知识点。
+    if (!cur || (!forceNodeDone && !isNewNodeDone(cur, cards))) return false;
+    const curIdx = items.indexOf(cur);
+    const candidates = items.filter((x) => x !== cur && x.state === 'pending' && x.idx > curIdx);
+    if (!candidates.length) {
+      if (S.newAllDoneKey !== route.key) {
+        S.newAllDoneKey = route.key;
+        log('[新版] 全部知识点已完成或无可继续节点');
+      }
+      return false;
+    }
+    const target = candidates[0];
+    if (!clickNewNodeSafely(target.el, target.uid, '下一未完成知识点')) return false;
+    S.nextLockUntil = now() + 14000;
+    S.replayingVideoId = '';
+    S.replayCount = 0;
+    S.stats.nextClicked++;
+    saveStats();
+    log('[新版] 切换到下一未完成知识点：', target.text.slice(0, 48));
+    return true;
+  }
+
+  function maybeJumpNew() {
+    if (!S.settings.enabled || !S.settings.skipCompleted) return;
+    if (S.quizOpen || now() < S.nextLockUntil) return;
+    if (isNewNavLocked()) return;
+    const elapsed = now() - S.startAt;
+    if (elapsed < 6000) return;
+
+    const items = getNewNodeItems();
+    if (!items.length) return;
+    const cards = getNewResourceCards();
+
+    const cur = getCurrentNewNode(items);
+    if (!cur) return;
+    // 完成判定：目录文案显示已完成，或当前知识点下资源卡片已全部完成（目录计数可能滞后）
+    if (!isNewNodeDone(cur, cards)) return;
+    const idx = items.indexOf(cur);
+
+    // 仅保留「当前知识点已完成 → 顺序切到后面下一个未完成知识点」的正向推进。
+    // 不再自动回跳前面的节点：切节点必然触发整页 reload，一旦节点进度识别有偏差
+    // （例如已完成节点仍显示 0/N），回跳就会变成在两个节点之间无限刷新。
+    let next = items.slice(idx + 1).find((x) => x.state === 'pending') || null;
+    if (!next) {
+      // 当前知识点已完成，但前面还存在未完成知识点时，顺序切回最早未完成节点补刷
+      // （经 clickNewNodeSafely 的冷却/熔断保护，不会形成刷新风暴）
+      next = items.slice(0, idx).find((x) => x.state === 'pending') || null;
+    }
+    if (!next) {
+      const route = getNewRouteInfo();
+      if (S.newAllDoneKey !== route.key) {
+        S.newAllDoneKey = route.key;
+        log(
+          '[新版] 全部知识点均已完成！',
+          items
+            .map((x) => `${x.state}:${x.text.slice(0, 10)}`)
+            .join(' | ')
+            .slice(0, 360)
+        );
+      }
+      return;
+    }
+    if (!clickNewNodeSafely(next.el, next.uid, '当前知识点已完成')) return;
+    S.nextLockUntil = now() + 14000;
+    S.replayingVideoId = '';
+    S.replayCount = 0;
+    S.stats.nextClicked++;
+    saveStats();
+    log('[新版] 当前知识点已完成，自动跳到未完成知识点：', next.text.slice(0, 48));
+  }
+
+  // ---------- 学习页批量刷题 HUD / 自动启动 ----------
+  function batchBusy(b) {
+    return Boolean(b && (b.phase === 'scanning' || b.phase === 'running'));
+  }
+
+  function syncBatchState(force) {
+    if (!isNewSite()) {
+      S.batch = null;
+      renderBatchHud();
+      return null;
+    }
+    if (!force && now() - S.batchSyncAt < 600) return S.batch;
+    S.batchSyncAt = now();
+    const b = callMainWorld('getBatchState');
+    if (b && typeof b === 'object' && b.phase) {
+      const prev = S.batch && S.batch.phase;
+      if (batchBusy(b) && prev !== 'scanning' && prev !== 'running') S.batchDismissed = false;
+      S.batch = b;
+    }
+    renderBatchHud();
+    return S.batch;
+  }
+
+  function ensureBatchHud() {
+    if (S.batchHud && S.batchHud.isConnected) return S.batchHud;
+    const el = document.createElement('div');
+    el.id = 'zhs-batch-hud';
+    el.style.cssText = [
+      'position:fixed',
+      'right:14px',
+      'bottom:14px',
+      'z-index:2147483646',
+      'width:300px',
+      'max-width:calc(100vw - 28px)',
+      'background:rgba(17,24,39,.95)',
+      'color:#e5e7eb',
+      'border:1px solid rgba(96,165,250,.45)',
+      'border-radius:10px',
+      'padding:10px 12px',
+      'font:12px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif',
+      'box-shadow:0 8px 24px rgba(0,0,0,.35)',
+    ].join(';');
+
+    const head = document.createElement('div');
+    head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;';
+    const title = document.createElement('strong');
+    title.textContent = '智慧树助手 · 批量刷题';
+    title.style.cssText = 'font-size:12px;color:#93c5fd;font-weight:600;';
+    const btns = document.createElement('div');
+    btns.style.cssText = 'display:flex;gap:6px;';
+    const stop = document.createElement('button');
+    stop.type = 'button';
+    stop.dataset.batchAct = 'stop';
+    stop.textContent = '停止';
+    stop.style.cssText =
+      'border:0;border-radius:6px;padding:2px 8px;background:#b91c1c;color:#fff;font-size:11px;cursor:pointer;';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.dataset.batchAct = 'close';
+    close.textContent = '关闭';
+    close.style.cssText =
+      'border:0;border-radius:6px;padding:2px 8px;background:#374151;color:#e5e7eb;font-size:11px;cursor:pointer;';
+    btns.appendChild(stop);
+    btns.appendChild(close);
+    head.appendChild(title);
+    head.appendChild(btns);
+
+    const text = document.createElement('div');
+    text.dataset.role = 'text';
+    text.style.cssText = 'white-space:pre-wrap;word-break:break-word;color:#e5e7eb;font-size:12px;line-height:1.55;';
+
+    el.appendChild(head);
+    el.appendChild(text);
+    el.addEventListener('click', (ev) => {
+      const t = ev.target && ev.target.closest ? ev.target.closest('[data-batch-act]') : null;
+      if (!t) return;
+      const act = t.getAttribute('data-batch-act');
+      if (act === 'stop') {
+        callMainWorld('batchStop');
+        syncBatchState(true);
+      } else if (act === 'close') {
+        S.batchDismissed = true;
+        renderBatchHud();
+      }
+    });
+    (document.body || document.documentElement).appendChild(el);
+    S.batchHud = el;
+    S.batchHudText = text;
+    S.batchHudStop = stop;
+    S.batchHudClose = close;
+    return el;
+  }
+
+  function renderBatchHud() {
+    const b = S.batch;
+    const show =
+      isNewSite() &&
+      b &&
+      b.phase &&
+      b.phase !== 'idle' &&
+      !S.batchDismissed &&
+      ['scanning', 'running', 'done', 'error', 'stopped'].includes(b.phase);
+    if (!show) {
+      if (S.batchHud) S.batchHud.style.display = 'none';
+      return;
+    }
+    ensureBatchHud();
+    S.batchHud.style.display = 'block';
+    const busy = batchBusy(b);
+    if (S.batchHudStop) S.batchHudStop.style.display = busy ? '' : 'none';
+    if (S.batchHudClose) S.batchHudClose.style.display = busy ? 'none' : '';
+
+    const lines = [];
+    const isVideoTask = b.task === 'video';
+    const titleEl = S.batchHud.querySelector('strong');
+    if (titleEl) titleEl.textContent = isVideoTask ? '智慧树助手 · 刷视频/知识点' : '智慧树助手 · 批量刷题';
+    if (b.phase === 'scanning') {
+      if (isVideoTask) lines.push(b.totalNodes ? `读取课程知识点：${b.totalNodes} 个` : '正在读取课程知识点…');
+      else lines.push(`扫描有题知识点：${b.scanned || 0}/${b.totalNodes || 0}`);
+    } else if (b.phase === 'running') {
+      lines.push(`进度：知识点 ${b.nodeIndex || 0}/${b.nodeTotal || 0}${!isVideoTask && b.round ? ` · 第 ${b.round}/${b.maxRounds || 1} 轮` : ''}`);
+      if (b.nodeName) lines.push(`当前：${String(b.nodeName).slice(0, 26)}`);
+      if (isVideoTask) {
+        if (b.nodeResourceTotal) lines.push(`本知识点：资源 ${b.nodeResourceDone || 0}/${b.nodeResourceTotal} 个`);
+        const ex = [];
+        ex.push(`已完成资源 ${b.totalResourceDone || 0}`);
+        if (b.totalResourceFailed) ex.push(`失败 ${b.totalResourceFailed}`);
+        lines.push(ex.join(' · '));
+      } else {
+        if (b.nodeQuestionTotal) lines.push(`本知识点：${b.nodeQuestionDone || 0}/${b.nodeQuestionTotal} 题`);
+        const ex = [];
+        if (b.totalKnown) ex.push(`有答案 ${b.totalKnown}`);
+        if (b.totalGuessed) ex.push(`猜测 ${b.totalGuessed}`);
+        if (ex.length) lines.push(ex.join(' · '));
+        if (b.mastery !== null && b.mastery !== undefined) lines.push(`当前掌握度：${b.mastery}%`);
+      }
+    } else if (b.phase === 'done') {
+      lines.push(`已完成 ✓ ${b.message || ''}`);
+      if (isVideoTask) {
+        if (b.totalResourceDone || b.totalResourceFailed) {
+          lines.push(`完成资源 ${b.totalResourceDone || 0} 个${b.totalResourceFailed ? ` · 失败 ${b.totalResourceFailed} 个` : ''} · 完成知识点 ${b.completedNodes || 0} 个`);
+        }
+      } else if (b.totalAnswered) {
+        lines.push(`共作答 ${b.totalAnswered} 题${b.totalGuessed ? ` · 猜测 ${b.totalGuessed}` : ''} · 满掌握度 ${b.completedNodes || 0} 个`);
+      }
+    } else if (b.phase === 'stopped') {
+      lines.push(b.message || '已手动停止');
+    } else if (b.phase === 'error') {
+      lines.push(`失败：${b.message || '未知错误'}`);
+    }
+    if (b.phase === 'running' && b.message) lines.push(b.message);
+    if (S.batchHudText) S.batchHudText.textContent = lines.join('\n');
+  }
+
+  function batchAutoDoneKey(route) {
+    return `${route.courseId}|${route.classId || ''}`;
+  }
+  function autoDoneRead(storageKey, route) {
+    try {
+      return sessionStorage.getItem(storageKey) === batchAutoDoneKey(route);
+    } catch (e) {
+      return false;
+    }
+  }
+  function autoDoneMark(storageKey, route) {
+    try {
+      sessionStorage.setItem(storageKey, batchAutoDoneKey(route));
+    } catch (e) {}
+  }
+  function batchAutoDoneRead(route) {
+    return autoDoneRead('zhs_batch_auto_done', route);
+  }
+  function batchAutoDoneMark(route) {
+    autoDoneMark('zhs_batch_auto_done', route);
+  }
+
+  function maybeAutoBatch() {
+    if (!isNewSite() || !S.settings.enabled) return;
+    if (batchBusy(S.batch)) return;
+    if (now() - S.startAt < 6000) return;
+    const route = getNewRouteInfo();
+    if (!route.courseId) return;
+
+    // 先视频/知识点、后刷题：两者都勾选时串行执行（视频批量完成后会自动继续刷题）
+    if (S.settings.autoBatchVideo) {
+      if (S.videoBatchAutoKey !== route.key && !autoDoneRead('zhs_video_batch_auto_done', route)) {
+        if (now() - (S.batchAutoKickAt || 0) >= 10000) {
+          S.batchAutoKickAt = now();
+          const resV = callMainWorld('batchStart', { task: 'video' });
+          if (resV && resV.ok) {
+            S.videoBatchAutoKey = route.key;
+            autoDoneMark('zhs_video_batch_auto_done', route);
+            S.batchDismissed = false;
+            log('[批量刷题] 进入学习页自动开始刷视频/知识点');
+            syncBatchState(true);
+          }
+          return;
+        }
+        return;
+      }
+    }
+
+    if (S.settings.autoBatchExam) {
+      if (S.batchAutoKey === route.key) return;
+      // 同一标签页会话内同一课程只自动触发一次（切换知识点会整页 reload，避免每次 reload 都重跑整门课）
+      if (batchAutoDoneRead(route)) return;
+      if (now() - (S.batchAutoKickAt || 0) < 10000) return;
+      S.batchAutoKickAt = now();
+      const mode = S.settings.batchMode === 'full' ? 'full' : 'once';
+      const res = callMainWorld('batchStart', { task: 'exam', mode, maxRounds: mode === 'full' ? 8 : 1 });
+      if (res && res.ok) {
+        S.batchAutoKey = route.key;
+        batchAutoDoneMark(route);
+        S.batchDismissed = false;
+        log('[批量刷题] 进入学习页自动开始', mode);
+        syncBatchState(true);
+      }
+    }
+  }
+
+  function getNewSiteStatus() {
+    const cards = getNewResourceCards();
+    const active = getNewActiveCard(cards);
+    const items = getNewNodeItems();
+    const cur = getCurrentNewNode(items);
+    const done = active ? active.done : cur ? cur.state === 'done' : false;
+    let percentage = 0;
+    if (cur && cur.total > 0) {
+      percentage = Math.round((cur.finished / cur.total) * 100);
+    } else if (cards.length) {
+      percentage = Math.round((cards.filter((c) => c.done).length / cards.length) * 100);
+    }
+    return {
+      curDone: done,
+      curPercentage: percentage,
+      curName: active ? active.name : cur ? cur.text.slice(0, 30) : '',
+    };
+  }
+
+  // ---------- 新版「直接完成」（实验性） ----------
+  // 思路参照「直接调接口把进度写满」：新版页面对非视频资源调用 /studyRecord/completed 标记完成；
+  // 视频资源则必须复刻页面播放器每 10 秒一次的 /studyRecord/study + /studyRecord/report 累计上报。
+  // 以上请求的加密由 MAIN world 使用页面自身的 window.labc / window.yxyz 完成（见 main-world.js）。
+  // 调用完成后刷新页面确认；若刷新后知识点仍未完成，本知识点自动回退正常播放。
+  const DIRECT_ATTEMPT_KEY = 'zhs_direct_attempt';
+
+  function readDirectAttempt() {
+    try {
+      const raw = sessionStorage.getItem(DIRECT_ATTEMPT_KEY);
+      const data = raw ? JSON.parse(raw) : null;
+      if (data && typeof data === 'object') {
+        const out = {};
+        const t = now();
+        for (const k of Object.keys(data)) {
+          const rec = data[k];
+          if (rec && typeof rec === 'object' && t - (Number(rec.at) || 0) < 6 * 3600 * 1000) {
+            out[k] = rec;
+          }
+        }
+        return out;
+      }
+    } catch (e) {}
+    return {};
+  }
+
+  function writeDirectAttempt(map) {
+    try {
+      sessionStorage.setItem(DIRECT_ATTEMPT_KEY, JSON.stringify(map || {}));
+    } catch (e) {}
+  }
+
+  /**
+   * 返回 true 表示本 tick 已由「直接完成」流程接管（不要继续常规播放/切换逻辑）。
+   */
+  function tickDirectNewSite() {
+    if (!S.settings.directComplete) {
+      S.directStatus = null;
+      return false;
+    }
+    const route = getNewRouteInfo();
+    if (!route.nodeUid) return false;
+
+    const items = getNewNodeItems();
+    // 目录还没渲染出来：等待页面加载，不做任何判断；长时间仍未渲染则放弃直接完成，回退正常流程
+    if (!items.length) return now() - S.startAt < 15000;
+    const cur = getCurrentNewNode(items);
+    if (!cur) return false;
+
+    const cards = getNewResourceCards();
+    if (isNewNodeDone(cur, cards)) {
+      // 已完成：交给 maybeJumpNew 切到下一未完成知识点
+      S.directStatus = null;
+      return false;
+    }
+
+    // 页面刚加载时稍等，等资源列表/播放器状态稳定
+    if (now() - S.startAt < 1800) return true;
+
+    const attempts = readDirectAttempt();
+    const rec = attempts[route.nodeUid];
+
+    if (rec) {
+      if (rec.stage === 'applied') {
+        // 已调用接口并刷新过：给页面 12 秒拉取最新状态；仍显示未完成则判定接口未生效，回退正常播放
+        const sinceLoad = now() - S.startAt;
+        if (sinceLoad < 12000) return true;
+        rec.stage = 'failed';
+        rec.at = now();
+        attempts[route.nodeUid] = rec;
+        writeDirectAttempt(attempts);
+        warn('[新版] 直接完成接口未生效（可能仅支持非视频资源），本知识点回退为正常播放');
+        return false;
+      }
+      if (rec.stage === 'failed') return false;
+    }
+
+    const st = callMainWorld('getDirectState');
+    if (st && st.nodeUid === route.nodeUid) {
+      if (st.state === 'running') {
+        S.directStatus = {
+          processed: Number(st.processed) || 0,
+          total: Number(st.total) || 0,
+          okCount: Number(st.okCount) || 0,
+          failed: Number(st.failed) || 0,
+        };
+        return true;
+      }
+      if (st.state === 'done') {
+        S.directStatus = null;
+        if (S.directDoneAt === st.startedAt) return false;
+        S.directDoneAt = st.startedAt;
+        const okCount = Number(st.okCount) || 0;
+        const failed = Number(st.failed) || 0;
+        if (okCount > 0 || st.nothingToDo) {
+          attempts[route.nodeUid] = {
+            stage: 'applied',
+            at: now(),
+            okCount,
+            failed,
+            nothingToDo: Boolean(st.nothingToDo),
+          };
+          writeDirectAttempt(attempts);
+          log(
+            `[新版] 直接完成请求已提交：成功 ${okCount} 个${failed ? `，失败 ${failed} 个` : ''}，刷新页面确认…`
+          );
+          if (Array.isArray(st.items)) {
+            try {
+              console.log('%c[ZHS] 直接完成明细', 'color:#2f9e44;font-weight:700', st.items);
+            } catch (e) {}
+          }
+          setTimeout(() => {
+            try {
+              location.reload();
+            } catch (e) {}
+          }, 800);
+          return true;
+        }
+        attempts[route.nodeUid] = {
+          stage: 'failed',
+          at: now(),
+          okCount: 0,
+          failed,
+          message: '接口均未接受',
+        };
+        writeDirectAttempt(attempts);
+        warn('[新版] 直接完成失败，回退为正常播放');
+        return false;
+      }
+      if (st.state === 'error') {
+        S.directStatus = null;
+        if (S.directDoneAt === st.startedAt) return false;
+        S.directDoneAt = st.startedAt;
+        attempts[route.nodeUid] = {
+          stage: 'failed',
+          at: now(),
+          message: String(st.message || '').slice(0, 140),
+        };
+        writeDirectAttempt(attempts);
+        warn('[新版] 直接完成接口异常，回退为正常播放：', st.message || '');
+        return false;
+      }
+    }
+
+    // 尚未请求过：触发一次（带 15 秒重试间隔）
+    if (!S.directKickAt || now() - S.directKickAt > 15000) {
+      S.directKickAt = now();
+      const started = callMainWorld('directComplete');
+      if (started && started.ok) {
+        log('[新版] 开始调用平台接口直接完成本知识点…');
+        renderBadge();
+        return true;
+      }
+      if (started && started.reason === 'no_encrypt') {
+        attempts[route.nodeUid] = { stage: 'failed', at: now(), message: 'no_encrypt' };
+        writeDirectAttempt(attempts);
+        warn('[新版] 当前页面缺少加密函数（labc/yxyz），无法直接完成，回退正常播放');
+        return false;
+      }
+      warn('[新版] 直接完成调用未启动，稍后重试');
+    }
+    return true;
+  }
+
+  /**
+   * 新版页面主循环：只做新版需要的动作，避免旧版 stuStudy 逻辑干扰。
+   */
+  function tickNewSite() {
+    if (!S.settings.enabled) {
+      renderBadge();
+      return;
+    }
+    if (checkBlocked()) {
+      renderBadge();
+      return;
+    }
+
+    // AI 随堂检测弹窗：自动作答/跳过，不打断它
+    if (isNewQuizOpen()) {
+      S.quizOpen = true;
+      void handleNewQuiz();
+      renderBadge();
+      return;
+    }
+    S.quizOpen = false;
+
+    // 批量任务（刷视频/知识点 或 刷题）执行中：暂停页面自动控制，避免切换资源/知识点触发整页 reload 打断后台任务
+    if (batchBusy(S.batch)) {
+      renderBadge();
+      return;
+    }
+
+    // 「直接完成」模式：尝试调用平台接口直接标记当前知识点资源，失败自动回退到正常播放
+    if (tickDirectNewSite()) {
+      renderBadge();
+      return;
+    }
+
+    maybeJumpNew();
+
+    const cards = getNewResourceCards();
+    const active = getNewActiveCard(cards);
+
+    // 当前资源已完成（含页面加载时默认打开已完成资源）：稍后切到下一资源/知识点
+    if (active && active.done) {
+      if (S.settings.autoNext && now() >= S.nextLockUntil) {
+        const items = getNewNodeItems();
+        // 目录尚未加载完成时稍等，避免误判后处理选学资源
+        if (!items.length && now() - S.startAt < 7000) {
+          renderBadge();
+          return;
+        }
+        const cur = getCurrentNewNode(items);
+        // 当前知识点已完成（目录显示完成 或 本节点资源卡片已全部完成）：交给 maybeJumpNew 按目录跳转，
+        // 不再处理当前知识点下可能存在的选学/选修资源；当前节点未完成则继续切本节点下一资源
+        if (S.settings.skipCompleted && isNewNodeDone(cur, cards)) {
+          renderBadge();
+          return;
+        }
+        if (!S.newAdvancePending) {
+          S.newAdvancePending = true;
+          setTimeout(() => {
+            S.newAdvancePending = false;
+            if (!S.settings.enabled || !S.settings.autoNext) return;
+            if (isNewQuizOpen()) return;
+            const curActive = getNewActiveCard();
+            if (curActive && curActive.done) advanceNew();
+          }, rand(1500, 2500));
+        }
+      }
+      renderBadge();
+      return;
+    }
+
+    const v = ensureVideo();
+    if (!v) {
+      // 页面可能仍在加载资源/播放器：绝不点击目录节点（会整页 reload，加载慢时反复跳转会无限刷新），
+      // 只尝试轻点未完成的资源卡片，让页面初始化出视频播放器
+      maybeAutoLoadNewResource(active, cards);
+      renderBadge();
+      return;
+    }
+
+    bindVideo(v);
+    trackNewWatch(v, active);
+
+    // 视频元素存在但没有片源（播放器初始化失败/资源未真正选中）：重新打开当前资源卡片初始化播放器
+    let hasSrc = false;
+    try {
+      hasSrc = Boolean(
+        v.currentSrc ||
+          v.src ||
+          v.getAttribute('src') ||
+          (v.querySelector && v.querySelector('source[src]'))
+      );
+    } catch (e) {}
+    if (!hasSrc && v.readyState === 0) {
+      if (!S.newNoSrcSince) S.newNoSrcSince = now();
+      // 给播放器足够的初始化时间；持续 6 秒仍无片源才重新打开资源卡片
+      if (now() - S.newNoSrcSince >= 6000) maybeAutoLoadNewResource(active, cards);
+      renderBadge();
+      return;
+    }
+    S.newNoSrcSince = 0;
+
+    if (S.settings.mute && !v.muted) {
+      try {
+        v.muted = true;
+      } catch (e) {}
+    }
+
+    const speed = Math.min(1.8, Math.max(0.5, Number(S.settings.speed) || 1));
+    if (v.playbackRate !== speed) {
+      try {
+        v.playbackRate = speed;
+      } catch (e) {}
+    }
+
+    const atEnd = v.ended || (v.duration > 10 && v.currentTime >= v.duration - 1.5 && v.paused);
+    if (atEnd) {
+      scheduleNewEndCheck(rand(1600, 2600));
+      renderBadge();
+      return;
+    }
+
+    if (v.paused) {
+      if (!isNewQuizOpen()) tryPlay(v);
+      renderBadge();
+      return;
+    }
+
+    checkStall(v);
+    renderBadge();
+  }
+
   // ---------- MutationObserver 快速响应 ----------
 
   function fastTick() {
     if (!S.settings.enabled) return;
     if (checkBlocked()) return;
+
+    if (isNewSite()) {
+      if (isNewQuizOpen()) {
+        S.quizOpen = true;
+        void handleNewQuiz();
+      }
+      return;
+    }
 
     if (isCaptchaActive()) {
       S.captchaOpen = true;
@@ -925,7 +2241,9 @@
     if (S.captchaOpen) {
       extra = S.captchaErrorHint ? ` · 安全验证(${S.captchaErrorHint.slice(0, 14)})` : ' · 安全验证识别中';
     } else if (S.quizOpen) extra = ' · 答题中';
-    else if (S.replayingVideoId) extra = ` · 补播重刷中(第${S.replayCount}次)`;
+    else if (S.directStatus) {
+      extra = ` · 直接完成 ${S.directStatus.processed || 0}/${S.directStatus.total || 0}`;
+    } else if (S.replayingVideoId) extra = ` · 补播重刷中(第${S.replayCount}次)`;
     S.badge.textContent = S.blocked
       ? '智慧树助手 已暂停'
       : `智慧树助手 ON${extra}`;
@@ -956,7 +2274,21 @@
       S.replayCount = 0;
       S.replayDoneAdvancePending = false;
       S.jumpTried = false;
+      S.nextLockUntil = 0;
+      S.newAdvancePending = false;
+      S.newEndPending = false;
+      clearTimeout(S.newEndTimer);
+      S.newNonVideoClickAt = 0;
+      S.newAllDoneKey = '';
+      S.newLogKey = '';
       S.startAt = now();
+    }
+
+    if (isNewSite()) {
+      syncBatchState(false);
+      maybeAutoBatch();
+      tickNewSite();
+      return;
     }
 
     const st = callMainWorld('getState');
@@ -1022,18 +2354,56 @@
   }
 
   function statusPayload() {
-    const st = callMainWorld('getState');
+    const newSite = isNewSite();
+    const st = newSite ? null : callMainWorld('getState');
+    const ns = newSite ? getNewSiteStatus() : null;
+    const batchRaw = newSite ? callMainWorld('getBatchState') : null;
+    const batch =
+      batchRaw && batchRaw.phase && batchRaw.phase !== 'idle'
+        ? {
+            task: batchRaw.task || 'exam',
+            phase: batchRaw.phase,
+            message: batchRaw.message || '',
+            mode: batchRaw.mode || 'once',
+            maxRounds: batchRaw.maxRounds || 1,
+            totalNodes: batchRaw.totalNodes || 0,
+            scanned: batchRaw.scanned || 0,
+            questionNodes: batchRaw.questionNodes || 0,
+            nodeIndex: batchRaw.nodeIndex || 0,
+            nodeTotal: batchRaw.nodeTotal || 0,
+            nodeName: batchRaw.nodeName || '',
+            round: batchRaw.round || 0,
+            nodeQuestionTotal: batchRaw.nodeQuestionTotal || 0,
+            nodeQuestionDone: batchRaw.nodeQuestionDone || 0,
+            nodeResourceTotal: batchRaw.nodeResourceTotal || 0,
+            nodeResourceDone: batchRaw.nodeResourceDone || 0,
+            mastery: batchRaw.mastery !== undefined ? batchRaw.mastery : null,
+            totalAnswered: batchRaw.totalAnswered || 0,
+            totalKnown: batchRaw.totalKnown || 0,
+            totalGuessed: batchRaw.totalGuessed || 0,
+            totalRounds: batchRaw.totalRounds || 0,
+            completedNodes: batchRaw.completedNodes || 0,
+            totalResources: batchRaw.totalResources || 0,
+            totalResourceDone: batchRaw.totalResourceDone || 0,
+            totalResourceFailed: batchRaw.totalResourceFailed || 0,
+          }
+        : null;
     return {
       ok: true,
+      platform: PLATFORM,
       href: location.href,
       enabled: S.settings.enabled,
-      hasVideo: !!S.video,
+      hasVideo: newSite ? Boolean(ensureVideo()) : !!S.video,
       hasVm: Boolean(st && st.hasVm),
-      paused: S.video ? S.video.paused : null,
-      time: S.video ? Math.round(S.video.currentTime || 0) : 0,
-      duration: S.video && Number.isFinite(S.video.duration) ? Math.round(S.video.duration) : 0,
-      curPercentage: st ? st.curPercentage : null,
-      curDone: st ? st.curDone : isCurrentChapterDoneInDom(),
+      paused: (newSite ? ensureVideo() : S.video) ? (newSite ? ensureVideo() : S.video).paused : null,
+      time: Math.round(((newSite ? ensureVideo() : S.video) || {}).currentTime || 0),
+      duration: (() => {
+        const v = newSite ? ensureVideo() : S.video;
+        return v && Number.isFinite(v.duration) ? Math.round(v.duration) : 0;
+      })(),
+      curPercentage: ns ? ns.curPercentage : st ? st.curPercentage : null,
+      curDone: ns ? ns.curDone : st ? st.curDone : isCurrentChapterDoneInDom(),
+      curName: ns ? ns.curName : st ? st.curName : '',
       replaying: Boolean(S.replayingVideoId),
       replayCount: S.replayCount || 0,
       quizOpen: S.quizOpen,
@@ -1041,6 +2411,15 @@
       captchaPrompt: st && st.captchaState ? st.captchaState.promptText : '',
       captchaErrorHint: S.captchaErrorHint || '',
       blocked: S.blocked,
+      direct: newSite
+        ? {
+            enabled: Boolean(S.settings.directComplete),
+            running: Boolean(S.directStatus),
+            processed: (S.directStatus && S.directStatus.processed) || 0,
+            total: (S.directStatus && S.directStatus.total) || 0,
+          }
+        : null,
+      batch,
       stats: { ...S.stats },
     };
   }
@@ -1049,6 +2428,32 @@
     try {
       chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!msg) return false;
+        if (msg.type === 'ZHS_BATCH_START' || msg.type === 'ZHS_BATCH_STOP') {
+          if (!isNewSite()) {
+            sendResponse({ ok: false, error: '当前不是新版 AI 智慧课程学习页' });
+            return false;
+          }
+          let res;
+          if (msg.type === 'ZHS_BATCH_STOP') {
+            res = callMainWorld('batchStop');
+          } else if (msg.task === 'video') {
+            S.batchDismissed = false;
+            res = callMainWorld('batchStart', { task: 'video' });
+          } else {
+            S.batchDismissed = false;
+            const mode = msg.mode === 'full' ? 'full' : msg.mode === 'once' ? 'once' : S.settings.batchMode === 'full' ? 'full' : 'once';
+            res = callMainWorld('batchStart', { task: 'exam', mode, maxRounds: msg.maxRounds || (mode === 'full' ? 8 : 1) });
+          }
+          syncBatchState(true);
+          const ok = !!(res && res.ok !== false);
+          sendResponse({
+            ok,
+            result: res || null,
+            error: res && res.error ? String(res.error) : '',
+            status: statusPayload(),
+          });
+          return false;
+        }
         if (msg.type === 'ZHS_GET_STATUS' || msg.type === 'ZHS_SCAN_NOW') {
           if (msg.type === 'ZHS_SCAN_NOW') tick();
           sendResponse(statusPayload());
