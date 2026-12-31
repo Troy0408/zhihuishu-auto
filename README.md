@@ -6,7 +6,7 @@
 - 新版 AI 智慧课程学习页：`ai-smart-course-student-pro.zhihuishu.com/learnPage/:courseId/:nodeUid/:classId`
 - 知识点练习 H5 页：`studentexamcomh5.zhihuishu.com/studentReviewTestOrExam/...`（`foAiRun=1&point=1`，即「知识点掌握度 → 去提升」）
 - 融合共享课 / 智慧慕课 H5 学习页：`studywisdomh5.zhihuishu.com/study/index?recruitAndCourseId=...`
-- 作业 / 章节测试 H5 做题页：`onlineexamh5new.zhihuishu.com/stuExamWeb.html#/webExamList/dohomework/{recruitId}/{stuExamId}/{examId}/{courseId}/{schoolId}/{meetCourseType}`（如 `.../dohomework/479677/erQdr4a1/e94pvD7w/1000154563/413/0`）
+- 作业 / 章节测试 H5 做题页：`onlineexamh5new.zhihuishu.com/stuExamWeb.html#/webExamList/dohomework/{recruitId}/{stuExamId}/{examId}/{courseId}/{schoolId}/{meetCourseType}`
 
 除安全验证识图与作业/章节测试答题会按你配置的接口地址直接请求你填写的 AI 服务外，所有逻辑均在本地浏览器运行，不收集、不上传任何个人数据，仅使用 `chrome.storage.local` 保存开关配置与本地统计（答案库保存在页面 `localStorage`）。
 
