@@ -1,11 +1,15 @@
 {
   "manifest_version": 3,
   "name": "智慧树自动刷课",
-  "version": "0.5.0",
-  "description": "自动播放智慧树共享课视频、自动作答弹题、自动过网易易盾安全验证、未满进度自动重播、自动切换下一节。",
-  "permissions": ["storage"],
+  "version": "0.9.5",
+  "description": "自动播放智慧树共享课 / AI 智慧课程视频、自动作答弹题与随堂检测、自动过网易易盾安全验证、未满进度自动重播、自动切换下一节、知识点练习 H5 自动作答提交、学习页一键后台批量刷完视频/知识点与有题知识点、智慧树 H5 学习页（studywisdomh5）视频与视频弹题自动刷、作业/章节测试做题页（onlineexamh5new）自动作答（优先抓平台解析答案与答案库，AI 兜底）保存交卷并回查。",
+  "permissions": [
+    "storage"
+  ],
   "host_permissions": [
     "*://studyvideoh5.zhihuishu.com/*",
+    "*://ai-smart-course-student-pro.zhihuishu.com/*",
+    "*://*.zhihuishu.com/*",
     "*://*.126.net/*",
     "*://*.163.com/*",
     "*://*.netease.com/*",
@@ -20,14 +24,84 @@
   },
   "content_scripts": [
     {
-      "matches": ["*://studyvideoh5.zhihuishu.com/*"],
-      "js": ["src/main-world.js"],
+      "matches": [
+        "*://studyvideoh5.zhihuishu.com/*",
+        "*://ai-smart-course-student-pro.zhihuishu.com/*",
+        "*://*.zhihuishu.com/learnPage/*"
+      ],
+      "js": [
+        "src/main-world.js"
+      ],
       "run_at": "document_start",
       "world": "MAIN"
     },
     {
-      "matches": ["*://studyvideoh5.zhihuishu.com/*"],
-      "js": ["src/config.js", "src/app.js"],
+      "matches": [
+        "*://studyvideoh5.zhihuishu.com/*",
+        "*://ai-smart-course-student-pro.zhihuishu.com/*",
+        "*://*.zhihuishu.com/learnPage/*"
+      ],
+      "js": [
+        "src/config.js",
+        "src/app.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "*://studentexamcomh5.zhihuishu.com/*"
+      ],
+      "js": [
+        "src/exam-world.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "*://studentexamcomh5.zhihuishu.com/*"
+      ],
+      "js": [
+        "src/exam-app.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "*://studywisdomh5.zhihuishu.com/*"
+      ],
+      "js": [
+        "src/wisdom-world.js"
+      ],
+      "run_at": "document_idle",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "*://studywisdomh5.zhihuishu.com/*"
+      ],
+      "js": [
+        "src/wisdom-app.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "*://onlineexamh5new.zhihuishu.com/*"
+      ],
+      "js": [
+        "src/homework-world.js"
+      ],
+      "run_at": "document_idle",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "*://onlineexamh5new.zhihuishu.com/*"
+      ],
+      "js": [
+        "src/homework-app.js"
+      ],
       "run_at": "document_idle"
     }
   ]

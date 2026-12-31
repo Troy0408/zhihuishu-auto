@@ -1,5 +1,5 @@
 /**
- * 后台 Service Worker（MV3，v0.5.0）
+ * 后台 Service Worker（MV3，v0.6.0）
  * 职责：
  *  1. 首次安装时写入默认配置
  *  2. 给工具栏图标显示开关状态
@@ -25,6 +25,11 @@ const DEFAULTS = {
   aiBaseUrl: 'https://api.siliconflow.cn/v1',
   aiApiKey: '',
   aiModel: 'Qwen/Qwen2.5-VL-72B-Instruct',
+  // 作业/章节测试文本答题模型（留空则复用 aiModel）
+  aiTextModel: '',
+  // 作业/章节测试（onlineexamh5new）设置
+  autoHomework: false,
+  homeworkSubmit: true,
 };
 
 const activePorts = new Set();
@@ -327,11 +332,115 @@ async function solveSpaceCaptchaByAI({ imageUrl, imageDataUrl, promptText, width
   };
 }
 
+/**
+ * 通用文本大模型问答（用于作业/章节测试 H5 做题页自动答题）。
+ * 复用设置里的 OpenAI 兼容配置：aiBaseUrl / aiApiKey，模型取 payload.model → settings.aiTextModel → settings.aiModel。
+ * payload: { messages:[{role,content}], temperature?, maxTokens?, model?, overrideConfig? }
+ */
+async function chatByAI(payload) {
+  const p = payload || {};
+  const { settings } = await chrome.storage.local.get('settings');
+  const cfg = { ...DEFAULTS, ...(settings || {}), ...(p.overrideConfig || {}) };
+
+  const apiKey = String(cfg.aiApiKey || '').trim();
+  if (!apiKey) {
+    return {
+      ok: false,
+      error: '尚未配置 AI API Key，请点击浏览器右上角插件图标填入 API Key（作业自动答题需要调用大模型）',
+    };
+  }
+  const endpoint = normalizeEndpoint(cfg.aiBaseUrl);
+  const model = String(p.model || cfg.aiTextModel || cfg.aiModel || '').trim();
+  if (!model) {
+    return { ok: false, error: '尚未配置 AI 模型名称，请在插件弹窗中填写「文本答题模型」' };
+  }
+  const messages = Array.isArray(p.messages)
+    ? p.messages
+        .filter((m) => m && typeof m.role === 'string' && typeof m.content === 'string' && m.content.trim())
+        .map((m) => ({ role: m.role, content: m.content }))
+    : [];
+  if (!messages.length) return { ok: false, error: 'AI 请求内容为空' };
+
+  const isDeepSeek = /deepseek\.com/i.test(endpoint) || /^deepseek/i.test(model);
+  const temperature = typeof p.temperature === 'number' && Number.isFinite(p.temperature) ? p.temperature : 0.2;
+  const maxTokens = Math.max(64, Math.min(4096, Number(p.maxTokens) || 1024));
+  const body = {
+    model,
+    temperature,
+    max_tokens: maxTokens,
+    ...(isDeepSeek ? { thinking: { type: 'disabled' } } : {}),
+    messages,
+  };
+
+  let resp;
+  try {
+    resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(body),
+    });
+    // 若部分接口不支持 thinking 字段返回 400，去掉 thinking 重试一次
+    if (!resp.ok && resp.status === 400 && body.thinking) {
+      delete body.thinking;
+      resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(body),
+      });
+    }
+  } catch (e) {
+    return { ok: false, error: `AI 接口网络异常: ${String(e && e.message ? e.message : e)}`, network: true };
+  }
+
+  const rawText = await resp.text();
+  if (!resp.ok) {
+    let errDetail = rawText.slice(0, 200);
+    try {
+      const errJson = JSON.parse(rawText);
+      errDetail = (errJson.error && (errJson.error.message || errJson.error.code)) || errDetail;
+    } catch (e) {}
+    return { ok: false, error: `AI 接口请求失败 (${resp.status}): ${errDetail}`, status: resp.status };
+  }
+
+  let data;
+  try {
+    data = JSON.parse(rawText);
+  } catch (e) {
+    return { ok: false, error: 'AI 接口返回非 JSON 格式' };
+  }
+
+  const msgObj = (data && data.choices && data.choices[0] && data.choices[0].message) || {};
+  const content = String(msgObj.content || '').trim();
+  const reasoning = String(msgObj.reasoning_content || '').trim();
+  const text = content || reasoning;
+  if (!text) return { ok: false, error: 'AI 返回内容为空' };
+
+  return { ok: true, content: text, model };
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return false;
 
   if (msg.type === 'ZHS_SOLVE_CAPTCHA') {
     solveSpaceCaptchaByAI(msg.payload || {})
+      .then((res) => sendResponse(res))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          error: String(err && err.message ? err.message : err),
+        })
+      );
+    return true; // 异步响应
+  }
+
+  if (msg.type === 'ZHS_AI_CHAT') {
+    chatByAI(msg.payload || {})
       .then((res) => sendResponse(res))
       .catch((err) =>
         sendResponse({
